@@ -169,3 +169,83 @@ func (f *failAfter) Write(p []byte) (int, error) {
 	f.n -= len(p)
 	return len(p), nil
 }
+
+// errWriter accepts limit bytes, then fails.
+type errWriter struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+var errWriteFailed = errors.New("write failed")
+
+func (w *errWriter) Write(p []byte) (int, error) {
+	if room := w.limit - w.buf.Len(); len(p) > room {
+		w.buf.Write(p[:max(room, 0)])
+		return max(room, 0), errWriteFailed
+	}
+	return w.buf.Write(p)
+}
+
+// WriteTo (io.Copy) gives the bytes Read gives, also after a partial Read,
+// around a shard that goes bad, and stops at a block with too few shards or
+// at a failing writer.
+func TestReaderWriteTo(t *testing.T) {
+	const bs = 4096
+	c, _ := New(4, 2)
+	data := make([]byte, 10*bs+123)
+	rand.New(rand.NewSource(11)).Read(data)
+	files := encodeFiles(t, c, data, bs)
+	l := Layout{Size: int64(len(data)), K: 4, BlockSize: bs, Hash: HashCRC32C}
+	hs := int64(HashCRC32C.Size())
+	files[1][l.ShardOffset(3)+hs] ^= 0x01 // block 3 of data shard 1
+	open := func(off, n int64) io.ReadCloser {
+		rd, err := c.NewReader(ReadOptions{
+			Layout: l, Offset: off, Length: n,
+			Open: func(i int, off, n int64) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(files[i][off : off+n])), nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rd
+	}
+	for _, rg := range [][2]int64{{0, int64(len(data))}, {100, int64(len(data)) - 200}, {bs - 1, 2}, {5 * bs, bs}, {7, 0}} {
+		for _, first := range []int{0, 1, 777} { // bytes read with Read first
+			rd := open(rg[0], rg[1])
+			p := make([]byte, min(int64(first), rg[1]))
+			if _, err := io.ReadFull(rd, p); err != nil {
+				t.Fatal(err)
+			}
+			var b bytes.Buffer
+			n, err := rd.(io.WriterTo).WriteTo(&b)
+			rd.Close()
+			got := append(p, b.Bytes()...)
+			if err != nil || n != int64(b.Len()) || !bytes.Equal(got, data[rg[0]:rg[0]+rg[1]]) {
+				t.Fatalf("range %v after %d: %d bytes (n %d), %v", rg, first, len(got), n, err)
+			}
+		}
+	}
+
+	// A failing writer: WriteTo returns its error and the bytes it took.
+	rd := open(0, int64(len(data)))
+	w := &errWriter{limit: 2*bs + 10}
+	n, err := rd.(io.WriterTo).WriteTo(w)
+	rd.Close()
+	if !errors.Is(err, errWriteFailed) || n != int64(w.limit) || !bytes.Equal(w.buf.Bytes(), data[:w.limit]) {
+		t.Fatalf("failing writer: n %d, %v", n, err)
+	}
+
+	// Block 6 loses three shards (more than m): the blocks before it are
+	// written, then too few shards.
+	for _, i := range []int{0, 2, 4} {
+		files[i][l.ShardOffset(6)+hs] ^= 0x01
+	}
+	rd = open(0, int64(len(data)))
+	var b bytes.Buffer
+	n, err = io.Copy(&b, rd)
+	rd.Close()
+	if !errors.Is(err, ErrTooFewShards) || n != 6*bs || !bytes.Equal(b.Bytes(), data[:6*bs]) {
+		t.Fatalf("too few shards: n %d, %v", n, err)
+	}
+}

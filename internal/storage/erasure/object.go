@@ -571,17 +571,57 @@ func (r *partsReader) Read(p []byte) (int, error) {
 				}
 				err = nil
 			}
-			if errors.Is(err, ec.ErrTooFewShards) {
-				err = fmt.Errorf("%w: %v", storage.ErrReadQuorum, err)
+			return n, readErr(err)
+		}
+		if err := r.nextPart(); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// WriteTo writes the rest of the range to w; each part writes straight from
+// its decoded blocks (see the erasure reader's WriteTo), without a copy
+// through the buffer of io.Copy.
+func (r *partsReader) WriteTo(w io.Writer) (int64, error) {
+	var total int64
+	for r.remaining > 0 {
+		if r.cur == nil || r.curLeft <= 0 {
+			if err := r.nextPart(); err != nil {
+				return total, err
 			}
-			return n, err
 		}
-		if r.cur != nil {
-			r.cur.Close()
-			r.cur = nil
+		n, err := io.Copy(w, r.cur) // the part reader ends with the range
+		total += n
+		r.curLeft -= n
+		r.remaining -= n
+		if err != nil {
+			return total, readErr(err)
 		}
+		if r.curLeft != 0 {
+			return total, io.ErrUnexpectedEOF
+		}
+	}
+	return total, nil
+}
+
+// readErr reports too few shards as a read quorum error.
+func readErr(err error) error {
+	if errors.Is(err, ec.ErrTooFewShards) {
+		return fmt.Errorf("%w: %v", storage.ErrReadQuorum, err)
+	}
+	return err
+}
+
+// nextPart closes the current part and opens the one the range continues
+// in.
+func (r *partsReader) nextPart() error {
+	if r.cur != nil {
+		r.cur.Close()
+		r.cur = nil
+	}
+	for {
 		if r.idx >= len(r.parts) {
-			return 0, io.ErrUnexpectedEOF
+			return io.ErrUnexpectedEOF
 		}
 		part := r.parts[r.idx]
 		r.idx++
@@ -592,10 +632,11 @@ func (r *partsReader) Read(p []byte) (int, error) {
 		n := min(part.Size-r.offset, r.remaining)
 		rd, err := r.openPart(part, r.offset, n)
 		if err != nil {
-			return 0, err
+			return err
 		}
 		r.cur, r.curLeft = rd, n
 		r.offset = 0
+		return nil
 	}
 }
 
