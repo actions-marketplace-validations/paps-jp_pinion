@@ -465,6 +465,41 @@ func (r *reader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// WriteTo writes the rest of the range to w straight from the decoded
+// blocks. io.Copy uses it, which saves the copy into its buffer that Read
+// makes: on a GET that copy of every byte was most of the memory traffic.
+func (r *reader) WriteTo(w io.Writer) (int64, error) {
+	var total int64
+	for {
+		for len(r.segs) > 0 {
+			seg := r.segs[0]
+			n, err := w.Write(seg)
+			total += int64(n)
+			if n == len(seg) {
+				r.segs = r.segs[1:]
+			} else {
+				r.segs[0] = seg[n:]
+				if err == nil {
+					err = io.ErrShortWrite
+				}
+			}
+			if err != nil {
+				return total, err
+			}
+		}
+		if r.err != nil {
+			return total, r.err
+		}
+		if r.remaining <= 0 {
+			return total, nil
+		}
+		if err := r.nextBlock(); err != nil {
+			r.err = err
+			return total, err
+		}
+	}
+}
+
 // nextBlock makes the next block current: it takes the background result
 // (or decodes now) and starts decoding the block after it into the other
 // buffer set.

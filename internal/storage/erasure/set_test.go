@@ -188,6 +188,25 @@ func (r *rig) get(bucket, key, vid string, off, n int64) ([]byte, error) {
 	return io.ReadAll(rd)
 }
 
+// getCopy reads like get, through io.Copy: the WriteTo path a GET takes.
+func (r *rig) getCopy(bucket, key string, off, n int64) ([]byte, error) {
+	o, err := r.set.OpenObject(context.Background(), bucket, key, "")
+	if err != nil {
+		return nil, err
+	}
+	rd, err := o.Reader(off, n)
+	if err != nil {
+		return nil, err
+	}
+	defer rd.Close()
+	if _, ok := rd.(io.WriterTo); !ok {
+		r.t.Fatalf("%T does not implement io.WriterTo", rd)
+	}
+	var b bytes.Buffer
+	_, err = io.Copy(&b, rd)
+	return b.Bytes(), err
+}
+
 func random(n int) []byte {
 	b := make([]byte, n)
 	rand.New(rand.NewSource(int64(n))).Read(b)
@@ -370,6 +389,12 @@ func TestMultipart(t *testing.T) {
 	got, err = r.get("b", "big", "", int64(len(p1))-5, 10)
 	if err != nil || !bytes.Equal(got, want[len(p1)-5:len(p1)+5]) {
 		t.Fatalf("read across parts: %v", err)
+	}
+	for _, rg := range [][2]int{{0, len(want)}, {len(p1) - 5, 10}, {7, len(p1)}, {len(p1) + 3, len(p2) - 3}} {
+		got, err := r.getCopy("b", "big", int64(rg[0]), int64(rg[1]))
+		if err != nil || !bytes.Equal(got, want[rg[0]:rg[0]+rg[1]]) {
+			t.Fatalf("copy range %v: %d bytes, %v", rg, len(got), err)
+		}
 	}
 }
 
