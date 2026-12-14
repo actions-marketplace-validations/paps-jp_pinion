@@ -60,6 +60,21 @@ jobs:
           go test -run '^$' -fuzz FuzzSegment -fuzztime 30s ./index
           go test -run '^$' -fuzz FuzzExtract -fuzztime 30s ./extract
           go test -run '^$' -fuzz FuzzQuery -fuzztime 30s ./ngram
+
+  kms-sakura:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: pinion-kms-sakura (SAKURA Cloud KMS plugin, separate module)
+        working-directory: plugins/kms-sakura
+        run: |
+          test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+          go vet ./...
+          go test -race -count=1 ./...
+
   sdk-go:
     runs-on: ubuntu-latest
     steps:

@@ -186,7 +186,7 @@ See [Operations](/operations/) for setting up HTTPS. For tests over HTTP only, s
 
 To manage keys in an external system such as Vault, a cloud KMS or an HSM, use a `kms/v1` plugin. The plugin issues a KEK for every object, and Pinion stores only its sealed (encrypted) form. Every read asks the plugin to unseal it.
 
-1. Get a `kms/v1` plugin. `pinion plugin new NAME --type kms --lang go` creates a skeleton, and the Go SDK has a sample that seals keys with a master key from a file (`sdk/go/examples/kms-file`).
+1. Get a `kms/v1` plugin. `pinion plugin new NAME --type kms --lang go` creates a skeleton, and the Go SDK has a sample that seals keys with a master key from a file (`sdk/go/examples/kms-file`). For the KMS of SAKURA Cloud, the repository has a plugin ready to build, [`plugins/kms-sakura`](https://github.com/paps-jp/pinion/tree/main/plugins/kms-sakura): the objects can be read only while the KMS key is enabled.
 2. Start the server with the plugin directory and the name of the KMS plugin in `PINION_KMS_PLUGIN`.
 
    ```sh

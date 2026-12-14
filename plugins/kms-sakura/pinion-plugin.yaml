@@ -1,0 +1,39 @@
+# yaml-language-server: $schema=../../docs/schema/pinion-plugin.schema.json
+# pinion-kms-sakura: seals the keys of encrypted objects with a key of
+# SAKURA Cloud KMS (kms/v1). Copy this file and the executable into
+# PINION_PLUGINS_DIR/kms-sakura/ and start the server with
+# PINION_KMS_PLUGIN=kms-sakura. See README.md for the settings.
+#
+# Do not rename the plugin once objects are written: every object records
+# the name of the plugin that sealed its key.
+name: kms-sakura
+version: 0.1.0
+api: kms/v1
+runtime: grpc
+entry: ./pinion-kms-sakura
+description: Seals the keys of encrypted objects with a key of SAKURA Cloud KMS.
+on_error: fail-closed
+permissions:
+  network: ["secure.sakura.ad.jp:443"]
+  # The server's environment variables the plugin may see (its settings).
+  secrets:
+    - SAKURA_KMS_KEY_ID
+    - SAKURA_KMS_KEYS
+    - SAKURA_KMS_ZONE
+    - SAKURA_KMS_ENDPOINT
+    - SAKURA_KMS_TOKEN_ENDPOINT
+    - SAKURA_KMS_SERVICE_PRINCIPAL_ID
+    - SAKURA_KMS_SERVICE_PRINCIPAL_KEY_ID
+    - SAKURA_KMS_PRIVATE_KEY_FILE
+    - SAKURA_KMS_PRIVATE_KEY
+    - SAKURA_KMS_ACCESS_TOKEN
+    - SAKURA_KMS_ACCESS_TOKEN_SECRET
+    - SAKURA_KMS_ACCESS_TOKEN_SECRET_FILE
+    - SAKURA_KMS_CACHE_TTL
+    - SAKURA_KMS_TIMEOUT
+limits:
+  # Above SAKURA_KMS_TIMEOUT (10s by default), which bounds one call with
+  # its retries.
+  timeout: 15s
+build:
+  command: [go, build, -o, pinion-kms-sakura, .]
