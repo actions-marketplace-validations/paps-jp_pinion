@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"net/http"
@@ -89,16 +90,46 @@ func getter(env map[string]string) func(string) string {
 	return func(k string) string { return env[k] }
 }
 
-// start builds a service from settings, with short waits between retries.
+// start builds a service from settings, with short waits between retries
+// and no data directory.
 func start(t testing.TB, env map[string]string) *service {
+	t.Helper()
+	return startIn(t, env, "")
+}
+
+func startIn(t testing.TB, env map[string]string, dataDir string) *service {
 	t.Helper()
 	cfg, err := loadConfig(getter(env), os.ReadFile)
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	s := newService(cfg)
+	s := newService(cfg, dataDir)
 	s.api.(*client).backoff = time.Millisecond
 	return s
+}
+
+// strict are settings with which the KMS is asked for every call, as the
+// tests of what the KMS answers need it.
+func strict(env map[string]string) map[string]string { return with(env, envCacheTTL, "0") }
+
+// wrappedOf is the wrapped intermediate key in a sealed key.
+func wrappedOf(t testing.TB, sealed []byte) string {
+	t.Helper()
+	_, _, wrapped, err := parseSealed(sealed)
+	if err != nil {
+		t.Fatalf("parseSealed(%q): %v", sealed, err)
+	}
+	return wrapped
+}
+
+// eventually waits for something a background call brings about.
+func eventually(t testing.TB, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting: %s", what)
+		}
+	}
 }
 
 func seal(t testing.TB, s *service, keyID, context string) (kek, sealed []byte) {
@@ -146,7 +177,7 @@ func TestRoundTripServicePrincipal(t *testing.T) {
 	m := newMock(t)
 	s := start(t, principalEnv(t, m))
 	kek, sealed := seal(t, s, "", "bucket/key")
-	if !bytes.HasPrefix(sealed, []byte("sakura-kms:v1:"+keyA+":")) {
+	if !bytes.HasPrefix(sealed, []byte("sakura-kms:v2:"+keyA+":")) {
 		t.Fatalf("sealed form %q", sealed)
 	}
 	if bytes.Contains(sealed, kek) {
@@ -161,11 +192,16 @@ func TestRoundTripServicePrincipal(t *testing.T) {
 	if bytes.Equal(kek, kek2) || bytes.Equal(sealed, sealed2) {
 		t.Fatal("two calls gave the same key")
 	}
-	if n := m.Count("token"); n != 1 {
-		t.Fatalf("%d access tokens issued for 5 calls, want 1", n)
+	// The KMS wrapped one intermediate key; the rest happened on this machine.
+	if m.Count("token") != 1 || m.Count("encrypt") != 1 || m.Count("decrypt") != 0 {
+		t.Fatalf("calls for 2 writes and 3 reads: token %d, encrypt %d, decrypt %d; want 1, 1, 0", m.Count("token"), m.Count("encrypt"), m.Count("decrypt"))
 	}
-	if m.Count("encrypt") != 2 || m.Count("decrypt") != 3 {
-		t.Fatalf("calls: encrypt %d, decrypt %d", m.Count("encrypt"), m.Count("decrypt"))
+	// Another server opens it with nothing but the sealed form and the KMS.
+	if got := mustOpen(t, start(t, principalEnv(t, m)), "", sealed, "bucket/key"); !bytes.Equal(got, kek) {
+		t.Fatal("another server opened another key")
+	}
+	if m.Count("decrypt") != 1 {
+		t.Fatalf("%d decrypt calls for the read on another server, want 1", m.Count("decrypt"))
 	}
 	for _, h := range m.SeenAuthorization() {
 		if !strings.HasPrefix(h, "Bearer ") {
@@ -237,12 +273,21 @@ func TestNamedKeys(t *testing.T) {
 	s := start(t, with(apiKeyEnv(m), envKeys, "team-a="+keyB+", team-c = 110000000003"))
 	for keyID, resource := range map[string]string{"": keyA, "team-a": keyB, "arn:aws:kms:team-a": keyB, keyA: keyA, keyB: keyB} {
 		kek, sealed := seal(t, s, keyID, "b/k")
-		if !bytes.HasPrefix(sealed, []byte("sakura-kms:v1:"+resource+":")) {
+		if !bytes.HasPrefix(sealed, []byte(sealPrefix+resource+":")) {
 			t.Fatalf("key ID %q sealed as %q, want KMS key %s", keyID, sealed, resource)
 		}
 		if got := mustOpen(t, s, keyID, sealed, "b/k"); !bytes.Equal(got, kek) {
 			t.Fatal("Decrypt returned another key")
 		}
+	}
+	// Each KMS key wraps an intermediate key of its own, and only one.
+	_, sealedA := seal(t, s, "", "b/k")
+	_, sealedB := seal(t, s, "team-a", "b/k")
+	if wrappedOf(t, sealedA) == wrappedOf(t, sealedB) {
+		t.Fatal("two KMS keys share an intermediate key")
+	}
+	if n := m.Count("encrypt"); n != 2 {
+		t.Fatalf("%d intermediate keys were wrapped for 2 KMS keys", n)
 	}
 	_, err := s.generate(&plugin.GenerateKeyRequest{KeyID: "team-b", Context: []byte("b/k")})
 	wantErr(t, err, `unknown KMS key "team-b"`, envKeys)
@@ -268,7 +313,7 @@ func TestObjectsSurviveAChangeOfTheDefaultKey(t *testing.T) {
 		t.Fatal("Decrypt returned another key")
 	}
 	_, sealed2 := seal(t, s2, "", "b/k")
-	if !bytes.HasPrefix(sealed2, []byte("sakura-kms:v1:"+keyB+":")) {
+	if !bytes.HasPrefix(sealed2, []byte(sealPrefix+keyB+":")) {
 		t.Fatalf("new objects are sealed as %q, want KMS key %s", sealed2, keyB)
 	}
 }
@@ -278,35 +323,50 @@ func TestRotation(t *testing.T) {
 	s := start(t, apiKeyEnv(m))
 	kek, sealed := seal(t, s, "", "b/k")
 	m.Rotate(keyA)
+	s.forget()
 	if got := mustOpen(t, s, "", sealed, "b/k"); !bytes.Equal(got, kek) {
 		t.Fatal("a key sealed before the rotation opened to another key")
 	}
 	kek2, sealed2 := seal(t, s, "", "b/k")
-	if got := mustOpen(t, s, "", sealed2, "b/k"); !bytes.Equal(got, kek2) {
+	fresh := start(t, apiKeyEnv(m))
+	if got := mustOpen(t, fresh, "", sealed2, "b/k"); !bytes.Equal(got, kek2) {
 		t.Fatal("a key sealed after the rotation opened to another key")
+	}
+	kek3, sealed3 := seal(t, fresh, "", "b/k")
+	if got := mustOpen(t, start(t, apiKeyEnv(m)), "", sealed3, "b/k"); !bytes.Equal(got, kek3) {
+		t.Fatal("an intermediate key wrapped after the rotation opened to another key")
 	}
 }
 
+// With SAKURA_KMS_CACHE_TTL=0 the KMS is asked for every call, so what it
+// refuses shows at once.
 func TestSuspendedAndRestrictedKey(t *testing.T) {
 	for _, env := range []func(testing.TB, *sakuramock.Server) map[string]string{principalEnv, func(_ testing.TB, m *sakuramock.Server) map[string]string { return apiKeyEnv(m) }} {
 		m := newMock(t)
-		s := start(t, env(t, m))
+		s := start(t, strict(env(t, m)))
 		kek, sealed := seal(t, s, "", "b/k")
 
 		m.SetState(keyA, sakuramock.Suspended)
+		before := m.Count("decrypt")
 		_, err := open(s, "", sealed, "b/k")
 		wantErr(t, err, "decrypt with key "+keyA, "HTTP 403", "suspended")
-		_, err = s.generate(&plugin.GenerateKeyRequest{Context: []byte("b/k")})
-		wantErr(t, err, "encrypt with key "+keyA, "HTTP 403")
-		if n := m.Count("decrypt"); n != 1 {
+		if n := m.Count("decrypt") - before; n != 1 {
 			t.Fatalf("a refused decrypt was sent %d times, want 1", n)
 		}
+		_, err = s.generate(&plugin.GenerateKeyRequest{Context: []byte("b/k")})
+		wantErr(t, err, "key "+keyA, "HTTP 403")
+		// A server that starts while the key is suspended writes nothing.
+		_, err = start(t, env(t, m)).generate(&plugin.GenerateKeyRequest{Context: []byte("b/k")})
+		wantErr(t, err, "encrypt with key "+keyA, "HTTP 403")
 
+		// Restricted: the KMS still decrypts. The intermediate key the
+		// server has stays in use; a new one cannot be made.
 		m.SetState(keyA, sakuramock.Restricted)
 		if got := mustOpen(t, s, "", sealed, "b/k"); !bytes.Equal(got, kek) {
 			t.Fatal("Decrypt returned another key")
 		}
-		_, err = s.generate(&plugin.GenerateKeyRequest{Context: []byte("b/k")})
+		seal(t, s, "", "b/k")
+		_, err = start(t, env(t, m)).generate(&plugin.GenerateKeyRequest{Context: []byte("b/k")})
 		wantErr(t, err, "HTTP 403", "restricted")
 
 		m.SetState(keyA, sakuramock.Active)
@@ -315,62 +375,277 @@ func TestSuspendedAndRestrictedKey(t *testing.T) {
 	}
 }
 
-func TestOpenedKeysAreNotKeptByDefault(t *testing.T) {
+func TestStrictSettingAsksForEveryCall(t *testing.T) {
 	m := newMock(t)
-	s := start(t, apiKeyEnv(m))
-	if s.cache != nil {
-		t.Fatal("a cache without " + envCacheTTL)
-	}
+	s := start(t, strict(apiKeyEnv(m)))
 	_, sealed := seal(t, s, "", "b/k")
+	before := m.Count("decrypt")
 	mustOpen(t, s, "", sealed, "b/k")
 	mustOpen(t, s, "", sealed, "b/k")
-	if n := m.Count("decrypt"); n != 2 {
-		t.Fatalf("%d decrypt calls for 2 reads, want 2", n)
+	seal(t, s, "", "b/2")
+	if n := m.Count("decrypt") - before; n != 3 {
+		t.Fatalf("%d decrypt calls for 2 reads and a write, want 3", n)
+	}
+	if n := m.Count("encrypt"); n != 1 {
+		t.Fatalf("%d intermediate keys were wrapped, want 1", n)
 	}
 }
 
-func TestCache(t *testing.T) {
+// An opened intermediate key is used for SAKURA_KMS_CACHE_TTL after the
+// KMS last opened it, and not a moment longer.
+func TestIntermediateKeyRunsOut(t *testing.T) {
 	m := newMock(t)
-	s := start(t, with(apiKeyEnv(m), envCacheTTL, "60s"))
+	s := start(t, apiKeyEnv(m))
+	if s.cfg.cacheTTL != 5*time.Minute {
+		t.Fatalf("the default is %s", s.cfg.cacheTTL)
+	}
+	var mu sync.Mutex
 	now := time.Unix(1_800_000_000, 0)
-	s.cache = newKeyCache(60*time.Second, 2, func() time.Time { return now })
+	s.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
 
 	kek, sealed := seal(t, s, "", "b/k")
+	for i := range 50 {
+		k, sl := seal(t, s, "", "b/"+string(rune('a'+i%26)))
+		mustOpen(t, s, "", sl, "b/"+string(rune('a'+i%26)))
+		if bytes.Equal(k, kek) {
+			t.Fatal("two objects got the same key")
+		}
+	}
+	if m.Count("encrypt") != 1 || m.Count("decrypt") != 0 {
+		t.Fatalf("calls for 51 writes and 50 reads: encrypt %d, decrypt %d; want 1 and 0", m.Count("encrypt"), m.Count("decrypt"))
+	}
+
+	// In the first half of the time nothing is asked.
+	advance(2 * time.Minute)
+	mustOpen(t, s, "", sealed, "b/k")
+	if n := m.Count("decrypt"); n != 0 {
+		t.Fatalf("%d decrypt calls in the first half, want 0", n)
+	}
+	// In the second half a call has the KMS open the key again, without
+	// waiting for it: the time starts anew.
+	advance(time.Minute)
+	mustOpen(t, s, "", sealed, "b/k")
+	eventually(t, "the key is opened again in the background", func() bool {
+		im := s.entry(keyA, wrappedOf(t, sealed))
+		im.mu.Lock()
+		defer im.mu.Unlock()
+		return m.Count("decrypt") == 1 && !im.refreshing
+	})
+	advance(4 * time.Minute) // 7 minutes after it was made, 4 after it was opened again
+	mustOpen(t, s, "", sealed, "b/k")
+	eventually(t, "the second background call", func() bool {
+		im := s.entry(keyA, wrappedOf(t, sealed))
+		im.mu.Lock()
+		defer im.mu.Unlock()
+		return m.Count("decrypt") == 2 && !im.refreshing
+	})
+
+	// The KMS key is suspended: the key in memory serves until its time ...
+	m.SetState(keyA, sakuramock.Suspended)
+	advance(4 * time.Minute)
+	if got := mustOpen(t, s, "", sealed, "b/k"); !bytes.Equal(got, kek) {
+		t.Fatal("Decrypt returned another key")
+	}
+	seal(t, s, "", "b/k")
+	eventually(t, "a refused background call", func() bool {
+		im := s.entry(keyA, wrappedOf(t, sealed))
+		im.mu.Lock()
+		defer im.mu.Unlock()
+		return m.Count("decrypt") >= 3 && !im.refreshing
+	})
+	advance(59 * time.Second)
+	mustOpen(t, s, "", sealed, "b/k")
+	// ... and no longer, for reads and for writes.
+	advance(2 * time.Second)
+	_, err := open(s, "", sealed, "b/k")
+	wantErr(t, err, "decrypt with key "+keyA, "HTTP 403")
+	_, err = s.generate(&plugin.GenerateKeyRequest{Context: []byte("b/2")})
+	wantErr(t, err, "HTTP 403")
+	im := s.entry(keyA, wrappedOf(t, sealed))
+	im.mu.Lock()
+	held := im.key != nil
+	im.mu.Unlock()
+	if held {
+		t.Fatal("the intermediate key is still in memory after it ran out")
+	}
+	// Every call asks while the KMS refuses, and none makes a new key.
+	before := m.Count("decrypt")
+	_, _ = open(s, "", sealed, "b/k")
+	_, _ = open(s, "", sealed, "b/k")
+	if n := m.Count("decrypt") - before; n != 2 {
+		t.Fatalf("%d decrypt calls for 2 reads while the key is suspended, want 2", n)
+	}
+	if n := m.Count("encrypt"); n != 1 {
+		t.Fatalf("%d intermediate keys were wrapped, want 1", n)
+	}
+	// Enabled again: one call to the KMS, then none.
+	m.SetState(keyA, sakuramock.Active)
+	before = m.Count("decrypt")
 	for range 3 {
 		if got := mustOpen(t, s, "", sealed, "b/k"); !bytes.Equal(got, kek) {
 			t.Fatal("Decrypt returned another key")
 		}
 	}
-	if n := m.Count("decrypt"); n != 1 {
-		t.Fatalf("%d decrypt calls for 3 reads with a cache, want 1", n)
+	if n := m.Count("decrypt") - before; n != 1 {
+		t.Fatalf("%d decrypt calls for 3 reads after the key was enabled, want 1", n)
 	}
-	// A kept key does not open for another object.
-	_, err := open(s, "", sealed, "b/other")
-	wantErr(t, err, "belongs to another object")
+}
 
-	// While it is kept, the object reads although the key is suspended ...
+// A server keeps its wrapped intermediate key in the data directory Pinion
+// gives the plugin, so it does not make one at every start.
+func TestIntermediateKeyAcrossRestarts(t *testing.T) {
+	m := newMock(t)
+	dir := filepath.Join(t.TempDir(), "plugin-data")
+	s1 := startIn(t, apiKeyEnv(m), dir)
+	kek, sealed := seal(t, s1, "", "b/k")
+	file := filepath.Join(dir, "intermediate-"+keyA+".wrapped")
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != filePrefix+keyA+":"+wrappedOf(t, sealed)+"\n" {
+		t.Fatalf("the file holds %q", raw)
+	}
+	s1.mu.Lock()
+	inMemory := bytes.Clone(s1.current[keyA].key)
+	s1.mu.Unlock()
+	if len(inMemory) != keySize || bytes.Contains(raw, inMemory) || bytes.Contains(raw, []byte(base64.StdEncoding.EncodeToString(inMemory))) {
+		t.Fatal("the file holds the intermediate key itself")
+	}
+
+	// The next run: the KMS opens the kept key, no new one is made.
+	s2 := startIn(t, apiKeyEnv(m), dir)
+	_, sealed2 := seal(t, s2, "", "b/2")
+	if wrappedOf(t, sealed2) != wrappedOf(t, sealed) {
+		t.Fatal("the next run made another intermediate key")
+	}
+	if got := mustOpen(t, s2, "", sealed, "b/k"); !bytes.Equal(got, kek) {
+		t.Fatal("Decrypt returned another key")
+	}
+	if m.Count("encrypt") != 1 || m.Count("decrypt") != 1 {
+		t.Fatalf("calls over two runs: encrypt %d, decrypt %d; want 1 and 1", m.Count("encrypt"), m.Count("decrypt"))
+	}
+
+	// While the KMS key is suspended, a run does not make a new key either.
 	m.SetState(keyA, sakuramock.Suspended)
-	now = now.Add(59 * time.Second)
-	mustOpen(t, s, "", sealed, "b/k")
-	// ... and no longer.
-	now = now.Add(2 * time.Second)
-	_, err = open(s, "", sealed, "b/k")
-	wantErr(t, err, "HTTP 403")
-	m.SetState(keyA, sakuramock.Active)
-
-	// It holds a bounded number of keys.
-	for _, k := range []string{"b/1", "b/2", "b/3", "b/4"} {
-		_, sealed := seal(t, s, "", k)
-		mustOpen(t, s, "", sealed, k)
+	s3 := startIn(t, apiKeyEnv(m), dir)
+	_, err = s3.generate(&plugin.GenerateKeyRequest{Context: []byte("b/3")})
+	wantErr(t, err, "decrypt with key "+keyA, "HTTP 403")
+	if n := m.Count("encrypt"); n != 1 {
+		t.Fatalf("a run with a suspended key called encrypt (%d calls)", n)
 	}
-	if n := len(s.cache.m); n > 2 {
-		t.Fatalf("the cache holds %d keys, want at most 2", n)
+	m.SetState(keyA, sakuramock.Active)
+	seal(t, s3, "", "b/3")
+
+	// Without the file a run makes a new key, and still reads the old objects.
+	s4 := start(t, apiKeyEnv(m))
+	_, sealed4 := seal(t, s4, "", "b/4")
+	if wrappedOf(t, sealed4) == wrappedOf(t, sealed) {
+		t.Fatal("a run without the file has the same intermediate key")
+	}
+	if got := mustOpen(t, s4, "", sealed, "b/k"); !bytes.Equal(got, kek) {
+		t.Fatal("Decrypt returned another key")
+	}
+
+	// A file that is not one of the plugin's stops writes and is left alone.
+	if err := os.WriteFile(file, []byte("something else\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := m.Count("encrypt")
+	s5 := startIn(t, apiKeyEnv(m), dir)
+	_, err = s5.generate(&plugin.GenerateKeyRequest{Context: []byte("b/5")})
+	wantErr(t, err, "is not a wrapped intermediate key", "move it away")
+	if got := mustOpen(t, s5, "", sealed, "b/k"); !bytes.Equal(got, kek) {
+		t.Fatal("reads need the file")
+	}
+	if b, _ := os.ReadFile(file); string(b) != "something else\n" || m.Count("encrypt") != before {
+		t.Fatal("the file was replaced")
+	}
+
+	// A data directory that cannot be written: the key is made all the same.
+	blocked := filepath.Join(t.TempDir(), "a-file")
+	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s6 := startIn(t, apiKeyEnv(m), filepath.Join(blocked, "sub"))
+	k6, sealed6 := seal(t, s6, "", "b/6")
+	if got := mustOpen(t, start(t, apiKeyEnv(m)), "", sealed6, "b/6"); !bytes.Equal(got, k6) {
+		t.Fatal("Decrypt returned another key")
+	}
+}
+
+// Many calls at once: one intermediate key is made, and one call opens it.
+func TestConcurrentCalls(t *testing.T) {
+	m := newMock(t)
+	s := start(t, principalEnv(t, m))
+	m.SetDelay(50 * time.Millisecond)
+	all := func(f func(i int)) {
+		var wg sync.WaitGroup
+		for i := range 32 {
+			wg.Add(1)
+			go func() { defer wg.Done(); f(i) }()
+		}
+		wg.Wait()
+	}
+	sealed, keks := make([][]byte, 32), make([][]byte, 32)
+	all(func(i int) {
+		out, err := s.generate(&plugin.GenerateKeyRequest{Context: []byte{byte(i)}})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		keks[i], sealed[i] = out.Plaintext, out.Ciphertext
+	})
+	if t.Failed() {
+		t.FailNow()
+	}
+	if m.Count("encrypt") != 1 || m.Count("decrypt") != 0 || m.Count("token") != 1 {
+		t.Fatalf("32 writes at once: encrypt %d, decrypt %d, token %d; want 1, 0, 1", m.Count("encrypt"), m.Count("decrypt"), m.Count("token"))
+	}
+	s.forget()
+	all(func(i int) {
+		got, err := open(s, "", sealed[i], string([]byte{byte(i)}))
+		if err != nil || !bytes.Equal(got, keks[i]) {
+			t.Errorf("read %d: %v", i, err)
+		}
+	})
+	if n := m.Count("decrypt"); n != 1 {
+		t.Fatalf("32 reads at once: %d decrypt calls, want 1", n)
+	}
+}
+
+// The intermediate keys of other servers are opened as their objects are
+// read; the plugin remembers a bounded number of them.
+func TestManyIntermediateKeys(t *testing.T) {
+	m := newMock(t)
+	s := start(t, apiKeyEnv(m))
+	kek, sealed := seal(t, s, "", "b/k")
+	for range maxEntries + 10 {
+		k, sl := seal(t, start(t, apiKeyEnv(m)), "", "b/other")
+		if got := mustOpen(t, s, "", sl, "b/other"); !bytes.Equal(got, k) {
+			t.Fatal("Decrypt returned another key")
+		}
+	}
+	s.mu.Lock()
+	n := len(s.opened)
+	s.mu.Unlock()
+	if n > maxEntries {
+		t.Fatalf("%d intermediate keys are remembered, want at most %d", n, maxEntries)
+	}
+	before := m.Count("decrypt")
+	_, sealed2 := seal(t, s, "", "b/2")
+	if got := mustOpen(t, s, "", sealed, "b/k"); !bytes.Equal(got, kek) || wrappedOf(t, sealed2) != wrappedOf(t, sealed) {
+		t.Fatal("the server's own intermediate key was forgotten")
+	}
+	if m.Count("decrypt") != before {
+		t.Fatal("the server's own intermediate key was opened again")
 	}
 }
 
 func TestRefusedCredentials(t *testing.T) {
 	m := newMock(t)
-	good := start(t, apiKeyEnv(m))
+	good := start(t, strict(apiKeyEnv(m)))
 	_, sealed := seal(t, good, "", "b/k")
 
 	t.Run("wrong API secret", func(t *testing.T) {
@@ -440,7 +715,7 @@ func TestAccessTokenIsRenewed(t *testing.T) {
 	m := newMock(t)
 	// A token that lives a second longer than the margin the plugin keeps.
 	m.SetTokenLifetime(tokenRenewBefore + time.Second)
-	s := start(t, principalEnv(t, m))
+	s := start(t, strict(principalEnv(t, m)))
 	_, sealed := seal(t, s, "", "b/k")
 	mustOpen(t, s, "", sealed, "b/k")
 	if n := m.Count("token"); n != 1 {
@@ -473,7 +748,7 @@ func TestAccessTokenIsRenewed(t *testing.T) {
 
 func TestRetries(t *testing.T) {
 	m := newMock(t)
-	s := start(t, apiKeyEnv(m))
+	s := start(t, strict(apiKeyEnv(m)))
 	_, sealed := seal(t, s, "", "b/k")
 
 	for _, status := range []int{http.StatusServiceUnavailable, http.StatusInternalServerError, http.StatusBadGateway, http.StatusTooManyRequests} {
@@ -517,7 +792,7 @@ func TestRetries(t *testing.T) {
 
 func TestTimeout(t *testing.T) {
 	m := newMock(t)
-	s := start(t, apiKeyEnv(m))
+	s := start(t, strict(apiKeyEnv(m)))
 	_, sealed := seal(t, s, "", "b/k")
 	s.cfg.callTimeout = 400 * time.Millisecond
 	s.api.(*client).attemptTimeout = 150 * time.Millisecond
@@ -529,14 +804,16 @@ func TestTimeout(t *testing.T) {
 		t.Fatalf("gave up after %s, want within the call timeout", d)
 	}
 	_, err = s.generate(&plugin.GenerateKeyRequest{Context: []byte("b/k")})
-	wantErr(t, err, "encrypt with key "+keyA)
+	wantErr(t, err, "key "+keyA, "no answer in time")
+	_, err = start(t, with(apiKeyEnv(m), envCallTimeout, "1s")).generate(&plugin.GenerateKeyRequest{Context: []byte("b/k")})
+	wantErr(t, err, "encrypt with key "+keyA, "no answer in time")
 	m.SetDelay(0)
 	mustOpen(t, s, "", sealed, "b/k")
 }
 
 func TestUnreachableAPI(t *testing.T) {
 	m := newMock(t)
-	s := start(t, apiKeyEnv(m))
+	s := start(t, strict(apiKeyEnv(m)))
 	_, sealed := seal(t, s, "", "b/k")
 	m.Close()
 	_, err := open(s, "", sealed, "b/k")
@@ -563,13 +840,16 @@ func answering(t *testing.T, status int, body string, header http.Header) (env m
 }
 
 func TestUnexpectedAnswers(t *testing.T) {
-	sealed := formatSealed(keyA, "QUJD")
+	sealed := formatSealed(keyA, make([]byte, saltSize+keySize+16), "QUJD")
+	b64 := base64.StdEncoding.EncodeToString
 	for name, c := range map[string]struct{ body, want string }{
-		"not JSON":        {"<html>busy</html>", "not JSON"},
-		"no plaintext":    {`{"Key":{}}`, "without a plaintext"},
-		"not base64":      {`{"Key":{"Plain":"***"}}`, "without a plaintext"},
-		"wrong length":    {`{"Key":{"Plain":"QUJD"}}`, "not a key this plugin sealed"},
-		"another context": {`{"Key":{"Plain":"` + strings.Repeat("QUJD", 16) + `QUJDQUJDQUJDQUJDQUJDQQ=="}}`, "belongs to another object"},
+		"not JSON":          {"<html>busy</html>", "not JSON"},
+		"no plaintext":      {`{"Key":{}}`, "without a plaintext"},
+		"not base64":        {`{"Key":{"Plain":"***"}}`, "without a plaintext"},
+		"wrong length":      {`{"Key":{"Plain":"QUJD"}}`, "not an intermediate key of this plugin"},
+		"something else":    {`{"Key":{"Plain":"` + b64(make([]byte, keySize+len(wrapMark))) + `"}}`, "not an intermediate key of this plugin"},
+		"another object":    {`{"Key":{"Plain":"` + b64(append(make([]byte, keySize), wrapMark[:]...)) + `"}}`, "belongs to another object"},
+		"plaintext too big": {`{"Key":{"Plain":"` + b64(append(make([]byte, keySize+1), wrapMark[:]...)) + `"}}`, "not an intermediate key of this plugin"},
 	} {
 		env, _ := answering(t, http.StatusOK, c.body, nil)
 		_, err := open(start(t, env), "", sealed, "b/k")
@@ -599,7 +879,7 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { elsewhere++ }))
 	defer other.Close()
 	env, _ := answering(t, http.StatusTemporaryRedirect, "", http.Header{"Location": {other.URL}})
-	_, err := open(start(t, env), "", formatSealed(keyA, "QUJD"), "b/k")
+	_, err := open(start(t, env), "", formatSealed(keyA, make([]byte, saltSize+keySize+16), "QUJD"), "b/k")
 	wantErr(t, err, "HTTP 307")
 	if elsewhere != 0 {
 		t.Fatal("the redirect was followed")
@@ -607,14 +887,20 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 }
 
 func TestSealedForm(t *testing.T) {
-	id, c, err := parseSealed(formatSealed(keyA, "v2:abc+/=="))
-	if err != nil || id != keyA || c != "v2:abc+/==" {
-		t.Fatalf("parseSealed: %q %q %v", id, c, err)
+	local := bytes.Repeat([]byte{7}, saltSize+keySize+16)
+	// The wrapped key is the service's text: whatever it holds is kept.
+	id, l, w, err := parseSealed(formatSealed(keyA, local, "v9:abc+/==:x"))
+	if err != nil || id != keyA || !bytes.Equal(l, local) || w != "v9:abc+/==:x" {
+		t.Fatalf("parseSealed: %q %x %q %v", id, l, w, err)
 	}
 	m := newMock(t)
 	s := start(t, apiKeyEnv(m))
-	for _, bad := range []string{"", "x", "sakura-kms:v2:" + keyA + ":abc", "sakura-kms:v1:" + keyA, "sakura-kms:v1::abc", "sakura-kms:v1:../../x:abc",
-		"sakura-kms:v1:" + keyA + ":", "sakura-kms:v1:" + keyA + ":" + strings.Repeat("A", maxCipher+1)} {
+	ok := base64.RawURLEncoding.EncodeToString(local)
+	for _, bad := range []string{"", "x", "sakura-kms:v1:" + keyA + ":abc", "sakura-kms:v3:" + keyA + ":" + ok + ":abc",
+		sealPrefix + keyA, sealPrefix + keyA + ":" + ok, sealPrefix + ":" + ok + ":abc", sealPrefix + "../../x:" + ok + ":abc",
+		sealPrefix + keyA + ":" + ok + ":", sealPrefix + keyA + "::abc", sealPrefix + keyA + ":***:abc",
+		sealPrefix + keyA + ":" + base64.RawURLEncoding.EncodeToString(local[:saltSize]) + ":abc",
+		sealPrefix + keyA + ":" + ok + ":" + strings.Repeat("A", maxCipher+1)} {
 		if _, err := open(s, "", []byte(bad), "b/k"); err == nil {
 			t.Errorf("sealed form %q was accepted", clip(bad, 60))
 		}
@@ -622,11 +908,32 @@ func TestSealedForm(t *testing.T) {
 	if m.Count("decrypt") != 0 {
 		t.Fatal("a malformed sealed key reached the API")
 	}
-	// A sealed key that was tampered with does not open.
-	_, sealed := seal(t, s, "", "b/k")
-	sealed[len(sealed)-6] ^= 1
-	if _, err := open(s, "", sealed, "b/k"); err == nil {
-		t.Fatal("a tampered sealed key opened")
+	// A sealed key that was tampered with does not open, wherever.
+	kek, sealed := seal(t, s, "", "b/k")
+	_, sealedLocal, wrapped, _ := parseSealed(sealed)
+	for i := range sealedLocal {
+		changed := bytes.Clone(sealedLocal)
+		changed[i] ^= 1
+		if _, err := open(s, "", formatSealed(keyA, changed, wrapped), "b/k"); err == nil {
+			t.Fatalf("a sealed key with byte %d changed opened", i)
+		}
+	}
+	// The sealed key of one intermediate key under the wrapped form of another.
+	_, sealedOther := seal(t, start(t, apiKeyEnv(m)), "", "b/k")
+	_, err = open(s, "", formatSealed(keyA, sealedLocal, wrappedOf(t, sealedOther)), "b/k")
+	wantErr(t, err, "belongs to another object")
+	// Under the resource ID of another KMS key the KMS does not open it.
+	if _, err := open(start(t, apiKeyEnv(m)), "", formatSealed(keyB, sealedLocal, wrapped), "b/k"); err == nil {
+		t.Fatal("a sealed key opened under another KMS key")
+	}
+	if got := mustOpen(t, s, "", sealed, "b/k"); !bytes.Equal(got, kek) {
+		t.Fatal("Decrypt returned another key")
+	}
+	// Two sealed keys of one object share nothing but the wrapped key.
+	_, again := seal(t, s, "", "b/k")
+	_, againLocal, _, _ := parseSealed(again)
+	if bytes.Equal(againLocal[:saltSize], sealedLocal[:saltSize]) || bytes.Equal(againLocal[saltSize:], sealedLocal[saltSize:]) {
+		t.Fatal("two sealed keys repeat a salt or a ciphertext")
 	}
 }
 
@@ -685,7 +992,7 @@ func TestConfigDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.endpoint != "https://secure.sakura.ad.jp/cloud/zone/is1a/api/cloud/1.1" || c.tokenURL != defaultTokenURL ||
-		c.cacheTTL != 0 || c.callTimeout != 10*time.Second {
+		c.cacheTTL != 5*time.Minute || c.callTimeout != 10*time.Second {
 		t.Fatalf("defaults: %+v", c)
 	}
 	c, err = loadConfig(getter(map[string]string{envKeyID: keyA, envToken: apiToken, envSecret: apiSecret, envZone: "tk1b",
@@ -729,12 +1036,27 @@ func TestCheckCommand(t *testing.T) {
 		return code, out.String() + errOut.String()
 	}
 	for _, env := range []map[string]string{principalEnv(t, m), apiKeyEnv(m)} {
+		m = newMock(t)
+		env[envEndpoint], env[envTokenURL] = m.APIURL(), m.TokenURL()
+		if env[envSPID] == "" {
+			delete(env, envTokenURL)
+		}
 		code, out := run(env, "check")
 		if code != 0 || !strings.Contains(out, "OK: sealed and opened a key with KMS key "+keyA) {
 			t.Fatalf("check: exit %d\n%s", code, out)
 		}
 		if strings.Contains(out, apiSecret) || strings.Contains(out, "PRIVATE KEY") {
 			t.Fatalf("check printed credentials:\n%s", out)
+		}
+		if !strings.Contains(out, "timings:") || strings.Count(out, "encrypt ") != 1 || strings.Count(out, "decrypt ") != 1 ||
+			!strings.Contains(out, "then 1000 keys sealed and opened on this machine") {
+			t.Fatalf("check did not time the calls:\n%s", out)
+		}
+		if m.Count("encrypt") != 1 || m.Count("decrypt") != 1 {
+			t.Fatalf("check called encrypt %d and decrypt %d times, want 1 and 1", m.Count("encrypt"), m.Count("decrypt"))
+		}
+		if signsIn := env[envSPID] != ""; strings.Contains(out, "sign in ") != signsIn {
+			t.Fatalf("sign-in timing with a service principal %v:\n%s", signsIn, out)
 		}
 	}
 	m.SetState(keyA, sakuramock.Suspended)
@@ -751,23 +1073,34 @@ func TestCheckCommand(t *testing.T) {
 	}
 }
 
-// The check a plugin runs at start fails when the KMS answers with a key
-// that is not the one it sealed.
-type lyingAPI struct{ kmsAPI }
+// The check fails when the KMS answers with something that is not the key
+// it wrapped.
+type lyingAPI struct {
+	kmsAPI
+	plain []byte
+}
 
-func (lyingAPI) decrypt(context.Context, string, string) ([]byte, error) {
-	return make([]byte, 64), nil
+func (l lyingAPI) decrypt(context.Context, string, string) ([]byte, error) {
+	return l.plain, nil
 }
 
 func TestCheckNoticesAWrongKey(t *testing.T) {
 	m := newMock(t)
-	s := start(t, apiKeyEnv(m))
-	if err := s.check(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	s.api = lyingAPI{s.api}
-	if err := s.check(context.Background()); err == nil {
-		t.Fatal("check passed although decrypt returned another key")
+	for name, plain := range map[string][]byte{
+		"zeros":                    make([]byte, 64),
+		"another intermediate key": append(bytes.Repeat([]byte{9}, keySize), wrapMark[:]...),
+	} {
+		s := start(t, apiKeyEnv(m))
+		if err := s.check(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		s.api = lyingAPI{s.api, plain}
+		if err := s.check(context.Background()); err == nil {
+			t.Fatalf("check passed although decrypt returned %s", name)
+		}
+		if !bytes.Equal(plain[:keySize], bytes.Repeat(plain[:1], keySize)) {
+			t.Fatal("the plugin wrote into what the API returned")
+		}
 	}
 }
 

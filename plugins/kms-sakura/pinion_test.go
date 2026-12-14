@@ -86,6 +86,8 @@ func TestWithPinion(t *testing.T) {
 		envKeyID+"="+keyA, envKeys+"=team-b="+keyB,
 		envEndpoint+"="+m.APIURL(), envTokenURL+"="+m.TokenURL(),
 		envSPID+"="+principalID, envSPKeyID+"="+kid, envSPKeyFile+"="+keyFile,
+		// Short, so the test sees a suspended key take effect.
+		envCacheTTL+"=2s",
 	)
 	run := func(args ...string) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -112,6 +114,7 @@ func TestWithPinion(t *testing.T) {
 		}
 	}
 	t.Logf("pinion plugin test:\n%s", out)
+	wrappedBefore := m.Count("encrypt") // the checks made an intermediate key of their own
 
 	var log syncBuffer
 	var server *exec.Cmd
@@ -182,8 +185,20 @@ func TestWithPinion(t *testing.T) {
 	must("encrypt", "set", "srv/team", "kms:team-b")
 	must("cp", src, "srv/team/b.bin")
 	same("srv/team/b.bin")
-	if m.Count("encrypt") < 2 || m.Count("decrypt") < 2 {
-		t.Fatalf("the KMS was not asked: encrypt %d, decrypt %d", m.Count("encrypt"), m.Count("decrypt"))
+	// The KMS wrapped one intermediate key for each of its keys, and opened
+	// the first in the check at start. More objects do not ask it to wrap more.
+	for i := range 10 {
+		must("cp", src, fmt.Sprintf("srv/enc/more-%d.bin", i))
+	}
+	same("srv/enc/more-9.bin")
+	if n := m.Count("encrypt") - wrappedBefore; n != 2 || m.Count("decrypt") < 1 {
+		t.Fatalf("calls to the KMS by the server: encrypt %d, decrypt %d; want 2 and at least 1", n, m.Count("decrypt"))
+	}
+	for _, id := range []string{keyA, keyB} {
+		kept := filepath.Join(data, ".pinion.sys", "plugin-data", "kms-sakura", "intermediate-"+id+".wrapped")
+		if b, err := os.ReadFile(kept); err != nil || !bytes.HasPrefix(b, []byte(filePrefix+id+":")) {
+			t.Fatalf("the wrapped intermediate key of %s is not kept: %v %q", id, err, clip(string(b), 60))
+		}
 	}
 
 	// On disk: no plaintext, and metadata that names the plugin and both keys.
@@ -217,8 +232,10 @@ func TestWithPinion(t *testing.T) {
 		t.Fatalf("of %d files under the data directory, %d name KMS key %s and %d name %s; want both", files, sealedA, keyA, sealedB, keyB)
 	}
 
-	// Suspending the KMS key stops reads and writes at once; the other key works on.
+	// Suspending the KMS key stops reads and writes once the opened
+	// intermediate key has run out; the other key works on.
 	m.SetState(keyA, sakuramock.Suspended)
+	time.Sleep(2500 * time.Millisecond)
 	if _, err := fetch("srv/enc/a.bin"); err == nil {
 		t.Fatal("the object was read although its KMS key is suspended")
 	}
@@ -229,14 +246,21 @@ func TestWithPinion(t *testing.T) {
 	m.SetState(keyA, sakuramock.Active)
 	same("srv/enc/a.bin")
 
-	// After a restart the objects are still read through the KMS.
+	// After a restart the objects are read through the KMS again, with the
+	// intermediate keys the server kept.
 	stopServer()
-	startServer()
 	before := m.Count("decrypt")
+	startServer()
 	same("srv/enc/a.bin")
 	same("srv/team/b.bin")
+	must("cp", src, "srv/enc/after-restart.bin")
+	must("cp", src, "srv/team/after-restart.bin")
+	same("srv/enc/after-restart.bin")
 	if m.Count("decrypt") == before {
 		t.Fatal("reads after a restart did not ask the KMS")
+	}
+	if n := m.Count("encrypt") - wrappedBefore; n != 2 {
+		t.Fatalf("%d intermediate keys were wrapped over two runs, want 2", n)
 	}
 	if !strings.Contains(log.String(), "the check at start passed") {
 		t.Errorf("the plugin's check at start is not in the server log:\n%s", log.String())

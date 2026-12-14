@@ -43,6 +43,7 @@ const (
 	defaultTokenURL    = "https://secure.sakura.ad.jp/cloud/api/iam/1.0/service-principals/oauth2/token"
 	defaultCallTimeout = 10 * time.Second
 	maxCallTimeout     = 60 * time.Second
+	defaultCacheTTL    = 5 * time.Minute
 	maxCacheTTL        = time.Hour
 )
 
@@ -57,7 +58,7 @@ type config struct {
 	servicePrincipal *servicePrincipal
 	apiKey           *apiKey
 
-	cacheTTL    time.Duration // 0: opened keys are not kept
+	cacheTTL    time.Duration // how long an opened intermediate key is used; 0: the KMS is asked for every call
 	callTimeout time.Duration // the whole of one GenerateKey or Decrypt, retries included
 }
 
@@ -77,7 +78,7 @@ var (
 // loadConfig reads the settings. Its errors name variables, never values.
 func loadConfig(getenv func(string) string, readFile func(string) ([]byte, error)) (*config, error) {
 	get := func(name string) string { return strings.TrimSpace(getenv(name)) }
-	c := &config{keys: map[string]string{}, tokenURL: defaultTokenURL, callTimeout: defaultCallTimeout}
+	c := &config{keys: map[string]string{}, tokenURL: defaultTokenURL, cacheTTL: defaultCacheTTL, callTimeout: defaultCallTimeout}
 
 	c.defaultKey = get(envKeyID)
 	if c.defaultKey == "" {
@@ -124,7 +125,7 @@ func loadConfig(getenv func(string) string, readFile func(string) ([]byte, error
 	var err error
 	if v := get(envCacheTTL); v != "" {
 		if c.cacheTTL, err = time.ParseDuration(v); err != nil || c.cacheTTL < 0 || c.cacheTTL > maxCacheTTL {
-			return nil, fmt.Errorf("%s must be a duration from 0 to %s (e.g. 60s); 0 keeps no opened keys", envCacheTTL, maxCacheTTL)
+			return nil, fmt.Errorf("%s must be a duration from 0 to %s (e.g. 5m); with 0 the KMS is asked for every object", envCacheTTL, maxCacheTTL)
 		}
 	}
 	if v := get(envCallTimeout); v != "" {

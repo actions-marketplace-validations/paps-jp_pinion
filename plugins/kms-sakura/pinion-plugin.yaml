@@ -7,7 +7,7 @@
 # Do not rename the plugin once objects are written: every object records
 # the name of the plugin that sealed its key.
 name: kms-sakura
-version: 0.1.0
+version: 0.2.0
 api: kms/v1
 runtime: grpc
 entry: ./pinion-kms-sakura
