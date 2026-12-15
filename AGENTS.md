@@ -78,6 +78,7 @@ Design rationale and roadmap: `docs/design-study.md`.
 | `internal/search` | metadata search: query language (`tag.x=y size>1GB modified<7d key^p/ text:WORD`) and the runner over the in-memory listing index; `text:` terms are answered by a `TextSource` |
 | `internal/textindex` | text search of contents: per-bucket enablement (bucket config `textIndex`), the queued feed of object contents to the search/v1 plugin, backfill, and the `TextSource` for `text:` |
 | `plugins/search-text` | `pinion-search-text`, the bundled search/v1 plugin (separate module, standard library only): extraction (text, Markdown, HTML, JSON, Office, PDF; Office and PDF in a sandboxed worker process), N-gram index (`.ngp` v4: the extracted text, and the documents of bundles, JSON Lines a document a line, gzip too; imported N-grams, `.ngt`), checks against the text, relevance, snippets, document counts by day and group, `pinion search-text` CLI; `cd plugins/search-text && go test ./...`. `extract/cid` holds CID tables generated from Adobe's CMaps (BSD-3-Clause, `go run ./extract/internal/gencid`) |
+| `plugins/kms-sakura` | `pinion-kms-sakura`, a kms/v1 plugin for the KMS of SAKURA Cloud (separate module, standard library only; not shipped in the archives or the image): seals each object's key with an intermediate key that a KMS key wraps over the service's REST API (the intermediate key is in memory only and is opened again by the KMS every `SAKURA_KMS_CACHE_TTL`; its wrapped form is in the plugin's data directory and in every sealed key), signing in as a service principal (RS256 JWT) or with an API key; `internal/sakuramock` is a mock of the API for tests; `cd plugins/kms-sakura && go test ./...` (`TestWithPinion` builds and starts a server) |
 | `internal/ext` | extension points (backend registry, event sinks) — experimental |
 | `internal/s3err` | S3 error codes with machine-readable hints |
 | `internal/client` | minimal S3 client used by the CLI |
@@ -93,6 +94,7 @@ gofmt -l .                 # must print nothing
 docker build -t pinion:dev .
 (cd sdk/go && go test ./...)   # Go SDK (separate module); sdk/ts: npm test; sdk/rust: cargo test
 (cd plugins/search-text && go test ./...)   # bundled text search plugin (separate module)
+(cd plugins/kms-sakura && go test ./...)    # SAKURA Cloud KMS plugin (separate module)
 scripts/s3-tests.sh        # ceph/s3-tests in Docker; update docs/compat.md with the result
 go test -run '^$' -bench . -benchmem -count 6 ./internal/erasure/ ./internal/auth/ ./internal/storage/disk/ ./internal/storage/erasure/ ./internal/s3/
 scripts/bench.sh           # warp load test in Docker (DRIVES=4 for an erasure set); see docs/performance.md

@@ -186,7 +186,7 @@ HTTPS の設定は[本番での運用](/operations/)を見てください。テ�
 
 Vault やクラウドの KMS、HSM など、外部の鍵管理システムで鍵を管理したいときは、`kms/v1` のプラグインを使います。プラグインがオブジェクトごとの KEK を発行し、Pinion は封をした（暗号化した）形だけを保存します。読み出すたびに、プラグインに封を開けてもらいます。
 
-1. `kms/v1` のプラグインを用意します。ひな形は `pinion plugin new NAME --type kms --lang go` で作れます。Go の SDK には、ファイルのマスター鍵で封をするサンプル（`sdk/go/examples/kms-file`）があります。
+1. `kms/v1` のプラグインを用意します。ひな形は `pinion plugin new NAME --type kms --lang go` で作れます。Go の SDK には、ファイルのマスター鍵で封をするサンプル（`sdk/go/examples/kms-file`）があります。さくらのクラウドの KMS には、ビルドすれば使えるプラグイン [`plugins/kms-sakura`](https://github.com/paps-jp/pinion/tree/main/plugins/kms-sakura) がリポジトリにあります。KMS キーが有効な間だけ、オブジェクトを読めます。
 2. プラグインのディレクトリを指定し、使う KMS プラグインの名前を `PINION_KMS_PLUGIN` に設定して起動します。
 
    ```sh

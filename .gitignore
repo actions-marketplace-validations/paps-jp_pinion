@@ -13,3 +13,4 @@ Cargo.lock
 /s3-tests-results/
 /bench-results/
 /_site/
+plugins/kms-sakura/pinion-kms-sakura
